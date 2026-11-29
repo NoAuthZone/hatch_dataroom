@@ -906,9 +906,10 @@ def watchdog(srv):
 
 
 # ------------------------------------------------- encrypted ZIP (WinZip AES-256, "AE-2")
-# Standard library only. AES itself is not in the standard library, so a small pure-Python AES-256 (encryption
-# direction only, which is all CTR mode needs) is included. If the optional "cryptography" package happens to be
-# installed it is used instead because it is much faster; the ZIP bytes are identical either way.
+# Standard library only. AES itself is not in the standard library, so there are three interchangeable backends
+# (the ZIP bytes are identical): the optional "cryptography" package if installed, otherwise the OpenSSL library that
+# Python itself uses for HTTPS (reached through ctypes, checked against the FIPS-197 test vector before use), and as
+# the last resort a small pure-Python AES-256 (encryption only, which is all CTR mode needs; about 1 MB/s).
 try:  # optional speed-up, never required
     from cryptography.hazmat.primitives.ciphers import Cipher as _Cipher, algorithms as _algs, modes as _modes
 except Exception:  # pragma: no cover
@@ -979,14 +980,115 @@ def _aes256_encrypt_blocks(rk, blocks):
     return struct.pack(">%dI" % len(out), *out)
 
 
+_FIPS_KEY = bytes(range(32))
+_FIPS_PT = bytes.fromhex("00112233445566778899aabbccddeeff")
+_FIPS_CT = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")  # FIPS-197 C.3: AES-256 test vector
+_OPENSSL = []            # cache: [factory or None]
+
+
+def _openssl_candidates():
+    """Places where Python's own OpenSSL (libcrypto) usually lives. Never the macOS system libcrypto in /usr/lib:
+    loading it from a program aborts the process on recent macOS versions."""
+    import glob
+    out = []
+    try:
+        import ctypes.util
+        found = ctypes.util.find_library("crypto")
+        if found:
+            out.append(found)
+    except Exception:
+        pass
+    pre = [sys.base_prefix, sys.prefix, os.path.dirname(sys.executable)]
+    if sys.platform == "win32":
+        for d in pre + [os.path.join(x, "DLLs") for x in pre]:
+            for n in ("libcrypto-3-x64.dll", "libcrypto-3.dll", "libcrypto-1_1-x64.dll", "libcrypto-1_1.dll"):
+                out.append(os.path.join(d, n))
+    else:
+        for d in [os.path.join(x, "lib") for x in pre]:
+            out += sorted(glob.glob(os.path.join(d, "libcrypto*.dylib")) + glob.glob(os.path.join(d, "libcrypto.so*")), reverse=True)
+        out += ["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", "libcrypto.3.dylib"]
+        for d in ("/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib", "/opt/homebrew/opt/openssl@1.1/lib",
+                  "/usr/local/opt/openssl@1.1/lib", "/opt/local/lib"):
+            out += sorted(glob.glob(os.path.join(d, "libcrypto*.dylib")), reverse=True)
+    if sys.platform == "darwin":
+        out = [c for c in out if not os.path.abspath(c).startswith("/usr/lib/")]
+    seen = set()
+    return [c for c in out if not (c in seen or seen.add(c))]
+
+
+def _openssl_ecb_factory():
+    """Return a function key -> ecb(blocks) that uses OpenSSL's AES-256 through ctypes, or None. The library is only
+    accepted if it reproduces the FIPS-197 test vector and the pure-Python AES on random data."""
+    if _OPENSSL:
+        return _OPENSSL[0]
+    factory = None
+    try:
+        import ctypes
+    except Exception:
+        ctypes = None
+    for cand in (_openssl_candidates() if ctypes else []):
+        try:
+            lib = ctypes.CDLL(cand)
+            vp, ci = ctypes.c_void_p, ctypes.c_int
+            lib.EVP_aes_256_ecb.restype, lib.EVP_aes_256_ecb.argtypes = vp, []
+            lib.EVP_CIPHER_CTX_new.restype, lib.EVP_CIPHER_CTX_new.argtypes = vp, []
+            lib.EVP_CIPHER_CTX_free.restype, lib.EVP_CIPHER_CTX_free.argtypes = None, [vp]
+            lib.EVP_EncryptInit_ex.restype = ci
+            lib.EVP_EncryptInit_ex.argtypes = [vp, vp, vp, ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_CIPHER_CTX_set_padding.restype, lib.EVP_CIPHER_CTX_set_padding.argtypes = ci, [vp, ci]
+            lib.EVP_EncryptUpdate.restype = ci
+            lib.EVP_EncryptUpdate.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(ci), ctypes.c_char_p, ci]
+
+            class _Ecb:
+                def __init__(self, key):
+                    self.ctx = lib.EVP_CIPHER_CTX_new()
+                    if not self.ctx or lib.EVP_EncryptInit_ex(self.ctx, lib.EVP_aes_256_ecb(), None, key, None) != 1:
+                        raise OSError("OpenSSL init failed")
+                    lib.EVP_CIPHER_CTX_set_padding(self.ctx, 0)
+
+                def __call__(self, blocks):
+                    out, n = ctypes.create_string_buffer(len(blocks) + 32), ci(0)
+                    if lib.EVP_EncryptUpdate(self.ctx, out, ctypes.byref(n), blocks, len(blocks)) != 1 or n.value != len(blocks):
+                        raise OSError("OpenSSL encrypt failed")
+                    return out.raw[:n.value]
+
+                def __del__(self):
+                    try:
+                        lib.EVP_CIPHER_CTX_free(self.ctx)
+                    except Exception:
+                        pass
+
+            rnd, data = secrets.token_bytes(32), secrets.token_bytes(16 * 64)
+            if _Ecb(_FIPS_KEY)(_FIPS_PT) != _FIPS_CT:
+                continue
+            if _Ecb(rnd)(data) != _aes256_encrypt_blocks(_aes256_round_keys(rnd), data):
+                continue
+            factory = _Ecb
+            break
+        except Exception:
+            continue
+    _OPENSSL.append(factory)
+    return factory
+
+
+def aes_backend():
+    """Which AES implementation encrypted ZIPs will use: 'cryptography', 'OpenSSL' or 'pure Python'."""
+    if _Cipher is not None:
+        return "cryptography"
+    return "OpenSSL" if _openssl_ecb_factory() else "pure Python"
+
+
 class AesCtr:
     """AES-256 in the CTR variant WinZip uses: 128-bit little-endian counter starting at 1."""
 
     def __init__(self, key, fast=True):
         self.counter, self.ks = 1, b""
+        ossl = _openssl_ecb_factory() if fast and _Cipher is None else None
         if fast and _Cipher is not None:
             self.enc = _Cipher(_algs.AES(key), _modes.ECB()).encryptor()
             self.ecb = self.enc.update
+        elif ossl:
+            self.ecb = ossl(key)
         else:
             rk = _aes256_round_keys(key)
             self.ecb = lambda blocks: _aes256_encrypt_blocks(rk, blocks)
@@ -1941,6 +2043,7 @@ def main():
         lim.append(f"{CFG['rate']:g} requests/s")
     if lim:
         extras.append("limits per address: " + ", ".join(lim))
+    extras.append(f"encrypted ZIP: AES via {aes_backend()}")
     extras.append(f"log {CFG['log']}" if CFG["log"] else "log off")
     print("Options:  " + "; ".join(extras))
     if not a.no_qr and sys.stdout.isatty():
