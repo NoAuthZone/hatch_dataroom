@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="img/hatch_dataroom-logo.svg" alt="hatch_dataroom logo" width="140">
+  <img src="img/hatch_dataroom.svg" alt="hatch_dataroom logo" width="140">
 </p>
 
 <h1 align="center">hatch<b>_</b>dataroom</h1>
